@@ -1,5 +1,5 @@
 /* ==================================================================
-   Legend Subs Training Tracker — Code.gs  (v13: simple weekly email, Phase 2 is a bonus for shift leaders)
+   Legend Subs Training Tracker — Code.gs  (v14: self-serve password setup and reset by emailed code)
    Bound to the master Google Sheet (Extensions > Apps Script).
    ================================================================== */
 
@@ -16,7 +16,7 @@ const DAY = 864e5;
 
 const HEADERS = {
   Stores: ['Store #', 'Name', 'Market'],
-  Users: ['Name', 'Email', 'Role', 'Stores', 'PIN', 'Active'],
+  Users: ['Name', 'Email', 'Role', 'Stores', 'Password (locked)', 'Active'],
   Tasks: ['Level', 'Section', 'Task', 'Order', 'Under-18 restricted'],
   Employees: ['Employee ID', 'Store #', 'Name', 'Date of birth', 'Start date', 'Position', 'Status', 'MIT program', 'Notes', 'Added'],
   Progress: ['Employee ID', 'Level', 'Section', 'Task', 'Done', 'Updated by', 'Updated at'],
@@ -31,7 +31,7 @@ const DEFAULT_STORES = [
   ['37008', 'Londonderry', 'South'], ['16072', 'Westford', 'South']
 ];
 
-// Role: admin (all stores), dm (their market), manager (their store). Fill blanks before locking PINs.
+// Role: admin (all stores), dm (their market), manager (their store). Leave the password column blank; people set their own.
 const DEFAULT_USERS = [
   ['Crowley', 'crowley@legend-subs.com', 'admin', 'ALL', '', true],
   ['Owner', '', 'admin', 'ALL', '', true],
@@ -304,12 +304,13 @@ function onOpen() {
   try {
     SpreadsheetApp.getUi().createMenu('Training App')
       .addItem('1. Set up sheets', 'setup')
-      .addItem('2. Lock in PINs', 'hashPins')
+      .addItem('2. Email password setup to new users', 'emailPasswordSetup')
       .addItem('3. Turn on weekly email', 'installWeeklyTrigger')
       .addSeparator()
       .addItem('Send weekly email now', 'sendWeeklyReport')
       .addItem('Tidy up the Progress tab', 'compactProgress')
       .addItem('Clear login lockouts', 'clearLockouts')
+      .addItem('Lock in typed temporary passwords', 'hashPins')
       .addToUi();
   } catch (e) { Logger.log('onOpen only adds the menu when the sheet opens. Pick "setup" in the dropdown instead.'); }
 }
@@ -427,10 +428,22 @@ function setup() {
   if (s1 && s1.getLastRow() === 0 && book.getSheets().length > 1) book.deleteSheet(s1);
   salt_();
   alert_('Sheets are ready. Tabs: ' + book.getSheets().map(s => s.getName()).join(', ') +
-    '\n\nNext: on the Users tab, fill in missing emails and type a 4–8 digit PIN for each person, then run "2. Lock in PINs".');
+    '\n\nNext: on the Users tab, fill in missing emails, then run "2. Email password setup to new users". Each person picks their own password.');
 }
 
-/* ---------------- PINs & sessions ---------------- */
+/* ---------------- Passwords & sessions ----------------
+   Each person sets their own password from the sign-in screen: they type their email, get a 6-digit code
+   emailed to the address on the Users tab, then choose a password. "Forgot password?" is the same flow.
+   Passwords are stored salted and hashed in the Users tab's password column (column E); nobody can read them back.
+   Older PINs (stored as "h:...") still work and are upgraded to the new format the next time that person signs in.
+   An admin can force a reset by clearing someone's cell in column E. */
+
+const PW_MIN = 8;                 // minimum password length
+const PW_ROUNDS = 300;            // hashing rounds (stored with each hash, so this can be raised later)
+const CODE_MINUTES = 15;          // how long an emailed code works
+const CODE_TRIES = 5;             // wrong code attempts before the code is thrown away
+const CODE_GAP_SECONDS = 60;      // wait between code emails to one address
+const CODE_MAX_PER_HOUR = 5;      // code emails per address per hour
 
 function salt_() {
   const p = PropertiesService.getScriptProperties();
@@ -438,24 +451,62 @@ function salt_() {
   if (!s) { s = Utilities.getUuid(); p.setProperty('PIN_SALT', s); }
   return s;
 }
+function b64_(s) { return Utilities.base64Encode(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, s, Utilities.Charset.UTF_8)); }
+// Old PIN format (kept so existing PINs keep working).
 function hashPin_(pin) {
   const bytes = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, salt_() + clean_(pin));
   return 'h:' + Utilities.base64Encode(bytes);
 }
+// New format: p2:<per-person salt>:<rounds>:<hash>. The app-wide secret salt is mixed in too.
+function hashPassword_(pw, salt, rounds) {
+  salt = salt || Utilities.getUuid().replace(/-/g, '');
+  rounds = rounds || PW_ROUNDS;
+  const pepper = salt_();
+  let h = b64_(pepper + ':' + salt + ':' + pw);
+  for (let i = 1; i < rounds; i++) h = b64_(h + salt + pw);
+  return 'p2:' + salt + ':' + rounds + ':' + h;
+}
+function isHashed_(v) { v = clean_(v); return v.indexOf('h:') === 0 || v.indexOf('p2:') === 0; }
+function checkPassword_(pw, stored) {
+  stored = clean_(stored);
+  if (!stored || pw == null || pw === '') return false;
+  if (stored.indexOf('p2:') === 0) {
+    const p = stored.split(':');
+    return hashPassword_(String(pw), p[1], parseInt(p[2], 10)) === stored;
+  }
+  if (stored.indexOf('h:') === 0) return hashPin_(pw) === stored;
+  return false;   // plain text in the sheet never works; it must be locked in first
+}
+function passwordProblem_(pw) {
+  pw = String(pw == null ? '' : pw);
+  if (pw.length < PW_MIN) return 'Use at least ' + PW_MIN + ' characters.';
+  if (pw.length > 100) return 'That password is too long.';
+  if (!/[A-Za-z]/.test(pw) || !/\d/.test(pw)) return 'Use at least one letter and one number.';
+  if (/^(.)\1+$/.test(pw.replace(/\d/g, ''))) return 'Pick something harder to guess.';
+  return '';
+}
+// Short fingerprint of the current password, stored in each session so changing the password signs out old sessions.
+function pwTag_(stored) { return clean_(stored).slice(-10); }
 
+// Menu item: locks in any passwords or PINs an admin typed into column E by hand (temporary passwords).
 function hashPins() {
   const s = sheet_(SH.USERS);
   let n = 0; const bad = [];
   rows_(SH.USERS).forEach((r, i) => {
-    const pin = clean_(r[4]);
-    if (!pin || pin.indexOf('h:') === 0) return;
-    if (!/^\d{4,8}$/.test(pin)) { bad.push(clean_(r[0]) || 'row ' + (i + 2)); return; }
-    s.getRange(i + 2, 5).setValue(hashPin_(pin)); n++;
+    const pw = clean_(r[4]);
+    if (!pw || isHashed_(pw)) return;
+    if (!/^\d{4,8}$/.test(pw) && passwordProblem_(pw)) { bad.push(clean_(r[0]) || 'row ' + (i + 2)); return; }
+    s.getRange(i + 2, 5).setValue(hashPassword_(pw)); n++;
   });
-  alert_(n + ' PIN(s) locked in. Write them down before you leave this screen; they can\'t be read back.' +
-    (bad.length ? '\n\nPINs must be 4–8 digits. Fix these and run it again: ' + bad.join(', ') : ''));
+  CacheService.getScriptCache().remove('tab:' + SH.USERS);
+  alert_(n + ' password(s) locked in. They can\'t be read back.\n\nEasier option: leave column E blank and use "Email password setup to new users" so each person picks their own.' +
+    (bad.length ? '\n\nThese need at least ' + PW_MIN + ' characters with a letter and a number: ' + bad.join(', ') : ''));
 }
 
+function userRow_(email) {
+  const i = rows_(SH.USERS).findIndex(r => norm_(r[1]) === email && bool_(r[5]));
+  return i < 0 ? null : { row: i + 2, values: rows_(SH.USERS)[i] };
+}
 function findUser_(email, fresh) {
   const r = (fresh ? rows_(SH.USERS) : cachedRows_(SH.USERS, 60)).find(r => norm_(r[1]) === email && bool_(r[5]));
   if (!r) return null;
@@ -466,32 +517,150 @@ function findUser_(email, fresh) {
 }
 function allStoreIds_() { return cachedRows_(SH.STORES, 300).map(r => clean_(r[0])).filter(Boolean); }
 
-function login(email, pin) {
+function startSession_(u, stored, action) {
+  const cache = CacheService.getScriptCache();
+  const token = Utilities.getUuid();
+  cache.put('tok:' + token, u.email + '|' + pwTag_(stored), SESSION_SECONDS);
+  log_(u, action, '', ''); try { cache.put('seen:' + u.email, '1', LOG_VISIT_GAP); } catch (err) {}
+  return { token: token, data: bootstrap_(u) };
+}
+
+function login(email, password) {
   email = norm_(email);
   const cache = CacheService.getScriptCache();
   const fk = 'fail:' + email;
   const fails = Number(cache.get(fk) || 0);
-  if (fails >= 5) throw new Error('Too many tries. Wait 15 minutes and try again.');
-  const u = findUser_(email, true);   // always read fresh so a new PIN works right away
-  if (!u || !u.pinHash || u.pinHash !== hashPin_(pin)) {
+  if (fails >= 5) throw new Error('Too many tries. Wait 15 minutes, or use "Forgot password?" to reset it.');
+  const u = findUser_(email, true);   // always read fresh so a new password works right away
+  if (u && !isHashed_(u.pinHash)) throw new Error('You haven\'t set a password yet. Tap "First time? Set up your password" below.');
+  if (!u || !checkPassword_(password, u.pinHash)) {
     cache.put(fk, String(fails + 1), 900);
-    throw new Error('That email and PIN don\'t match. Check both and try again.');
+    throw new Error('That email and password don\'t match. Check both, or use "Forgot password?".');
   }
   cache.remove(fk);
-  const token = Utilities.getUuid();
-  cache.put('tok:' + token, email, SESSION_SECONDS);
-  log_(u, 'Signed in', '', ''); try { cache.put('seen:' + email, '1', LOG_VISIT_GAP); } catch (err) {}
-  return { token: token, data: bootstrap_(u) };
+  let stored = u.pinHash;
+  // Quietly move old PINs to the new format.
+  if (stored.indexOf('h:') === 0) {
+    try { const hit = userRow_(email); stored = hashPassword_(String(password)); sheet_(SH.USERS).getRange(hit.row, 5).setValue(stored); cache.remove('tab:' + SH.USERS); }
+    catch (err) { stored = u.pinHash; }
+  }
+  return startSession_(u, stored, 'Signed in');
 }
+
+// Step 1 of set up / reset: email a 6-digit code. The answer is the same whether or not the email is on the list.
+function requestPasswordCode(email) {
+  email = norm_(email);
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) throw new Error('Enter the email address you use for the app.');
+  const done = { ok: true, minutes: CODE_MINUTES };
+  const cache = CacheService.getScriptCache();
+  if (cache.get('rqgap:' + email)) throw new Error('A code was just sent. Wait a minute before asking for another one.');
+  const hour = Number(cache.get('rqhr:' + email) || 0);
+  if (hour >= CODE_MAX_PER_HOUR) throw new Error('Too many codes requested. Try again in an hour, or ask an admin.');
+  cache.put('rqgap:' + email, '1', CODE_GAP_SECONDS);
+  cache.put('rqhr:' + email, String(hour + 1), 3600);
+
+  const u = findUser_(email, true);
+  if (!u) return done;
+  const code = String(100000 + parseInt(Utilities.getUuid().replace(/-/g, '').slice(0, 12), 16) % 900000);
+  cache.put('rc:' + email, JSON.stringify({ h: b64_(salt_() + ':code:' + email + ':' + code), n: 0 }), CODE_MINUTES * 60);
+  const setup = !isHashed_(u.pinHash);
+  const what = setup ? 'set up your password' : 'reset your password';
+  const html =
+    '<div style="font-family:Arial,sans-serif;font-size:15px;color:#1C2633;max-width:480px">' +
+    '<p>Hi ' + esc_(u.name || '') + ',</p>' +
+    '<p>Use this code to ' + what + ' for the Legend Subs Training app:</p>' +
+    '<p style="font-size:30px;font-weight:bold;letter-spacing:6px;color:#13294B;margin:18px 0">' + code + '</p>' +
+    '<p>It works for ' + CODE_MINUTES + ' minutes. If you didn\'t ask for this, ignore this email; your password won\'t change.</p>' +
+    '</div>';
+  MailApp.sendEmail({ to: email, subject: 'Your Legend Subs Training code: ' + code, htmlBody: html,
+    body: 'Your code to ' + what + ' for the Legend Subs Training app is ' + code + '. It works for ' + CODE_MINUTES + ' minutes.',
+    name: 'Legend Subs Training' });
+  log_(u, setup ? 'Requested password setup code' : 'Requested password reset code', '', '');
+  return done;
+}
+
+// Step 2: check the code, save the new password, and sign them in.
+function resetPassword(email, code, password) {
+  email = norm_(email);
+  code = clean_(code).replace(/\s/g, '');
+  const cache = CacheService.getScriptCache(), k = 'rc:' + email;
+  let rec = null; try { rec = JSON.parse(cache.get(k) || 'null'); } catch (e) {}
+  if (!rec) throw new Error('That code has expired or wasn\'t requested. Ask for a new one.');
+  if (rec.h !== b64_(salt_() + ':code:' + email + ':' + code)) {
+    rec.n++;
+    if (rec.n >= CODE_TRIES) { cache.remove(k); throw new Error('Too many wrong codes. Ask for a new one.'); }
+    cache.put(k, JSON.stringify(rec), CODE_MINUTES * 60);
+    throw new Error('That code isn\'t right. Check the latest email and try again.');
+  }
+  const problem = passwordProblem_(password);
+  if (problem) throw new Error(problem);
+  const lock = LockService.getScriptLock(); lock.waitLock(20000);
+  let u, stored, wasSetup;
+  try {
+    const hit = userRow_(email);
+    if (!hit) { cache.remove(k); throw new Error('That email isn\'t active in the app. Ask an admin.'); }
+    wasSetup = !isHashed_(hit.values[4]);
+    stored = hashPassword_(String(password));
+    sheet_(SH.USERS).getRange(hit.row, 5).setValue(stored);
+    SpreadsheetApp.flush();
+  } finally { lock.releaseLock(); }
+  cache.removeAll([k, 'fail:' + email, 'tab:' + SH.USERS]);
+  u = findUser_(email, true);
+  return startSession_(u, stored, wasSetup ? 'Set up password' : 'Reset password');
+}
+
+// Signed-in change: needs the current password.
+function changePassword(token, current, next) {
+  const u = auth_(token);
+  const fresh = findUser_(u.email, true);
+  if (!checkPassword_(current, fresh.pinHash)) throw new Error('Your current password isn\'t right.');
+  const problem = passwordProblem_(next);
+  if (problem) throw new Error(problem);
+  const hit = userRow_(u.email);
+  const stored = hashPassword_(String(next));
+  sheet_(SH.USERS).getRange(hit.row, 5).setValue(stored);
+  const cache = CacheService.getScriptCache();
+  cache.remove('tab:' + SH.USERS);
+  // Keep this device signed in; other devices are signed out.
+  cache.put('tok:' + token, u.email + '|' + pwTag_(stored), SESSION_SECONDS);
+  log_(u, 'Changed password', '', '');
+  return true;
+}
+
 function resume(token) { const u = auth_(token); logVisit_(u); return bootstrap_(u); }
 function logout(token) { CacheService.getScriptCache().remove('tok:' + token); return true; }
 
 function auth_(token) {
-  const email = token && CacheService.getScriptCache().get('tok:' + token);
-  const u = email && findUser_(email);
-  if (!u) throw new Error('SESSION_EXPIRED');
+  const v = token && CacheService.getScriptCache().get('tok:' + token);
+  if (!v) throw new Error('SESSION_EXPIRED');
+  const parts = v.split('|'), email = parts[0];
+  const u = findUser_(email);
+  // A password change or reset (or an admin clearing the cell) ends sessions that used the old password.
+  if (!u || parts.length < 2 || parts[1] !== pwTag_(u.pinHash)) throw new Error('SESSION_EXPIRED');
   return u;
 }
+
+// Menu item: emails everyone on the Users tab who doesn't have a password yet, with the link and how to set one up.
+function emailPasswordSetup() {
+  const link = setting_('App link') || (function () { try { return ScriptApp.getService().getUrl(); } catch (e) { return ''; } })();
+  if (!link) { alert_('Put the web app link in Settings > "App link" first.'); return; }
+  const sent = [], skipped = [];
+  rows_(SH.USERS).forEach(r => {
+    const name = clean_(r[0]), email = norm_(r[1]);
+    if (!bool_(r[5]) || isHashed_(r[4])) return;
+    if (!email) { skipped.push(name || '(no name)'); return; }
+    MailApp.sendEmail({ to: email, name: 'Legend Subs Training', subject: 'Set up your Legend Subs Training login',
+      htmlBody: '<div style="font-family:Arial,sans-serif;font-size:15px;color:#1C2633;max-width:480px">' +
+        '<p>Hi ' + esc_(name) + ',</p><p>You have a login for the Legend Subs Training app.</p>' +
+        '<p><a href="' + esc_(link) + '" style="display:inline-block;background:#13294B;color:#fff;padding:10px 16px;border-radius:6px;text-decoration:none;font-weight:bold">Open the app</a></p>' +
+        '<p>Tap <b>First time? Set up your password</b>, enter this email address (' + esc_(email) + '), and we\'ll email you a code to create your password.</p></div>',
+      body: 'Hi ' + name + ', open ' + link + ', tap "First time? Set up your password", and enter ' + email + ' to get a code.' });
+    sent.push(name || email);
+  });
+  alert_((sent.length ? 'Setup email sent to: ' + sent.join(', ') : 'Everyone already has a password.') +
+    (skipped.length ? '\n\nNo email on the Users tab for: ' + skipped.join(', ') : ''));
+}
+
 // Inactive (on leave, seasonal) and Former employees are both left out of active counts.
 function isOff_(status) { return status === 'Inactive' || status === 'Former'; }
 function canSee_(u, storeId) {
@@ -1236,8 +1405,8 @@ function getActivity(token, days) {
     const em = norm_(r[1]);
     if (!em || !bool_(r[5])) return;
     const pin = clean_(r[4]);
-    person(em, clean_(r[0]), norm_(r[2]), storeLabel(r[3])).login = pin.indexOf('h:') === 0 ? 'ready' : pin ? 'pending' : 'none';
-    if (pin.indexOf('h:') === 0) clean_(r[3]).split(/[,\s]+/).forEach(id => { covered[norm_(r[2]) === 'manager' ? id : ''] = true; });
+    person(em, clean_(r[0]), norm_(r[2]), storeLabel(r[3])).login = isHashed_(pin) ? 'ready' : pin ? 'pending' : 'none';
+    if (isHashed_(pin)) clean_(r[3]).split(/[,\s]+/).forEach(id => { covered[norm_(r[2]) === 'manager' ? id : ''] = true; });
   });
 
   const s = ss_().getSheetByName(LOG_SHEET);
