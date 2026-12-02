@@ -91,13 +91,17 @@ function planFind_(week, storeId) {
 }
 
 function planWrite_(week, storeId, status, data, who) {
-  const s = planSheet_();
-  const found = planFind_(week, storeId);
-  const now = new Date();
-  const row = [week, String(storeId), status, JSON.stringify(data), who || 'Tracker', now, status === 'Sent' ? now : (found && found.sentAt) || ''];
-  if (found) s.getRange(found.row, 1, 1, row.length).setValues([row]);
-  else s.appendRow(row);
-  s.getRange(2, 1, Math.max(s.getLastRow() - 1, 1), 1).setNumberFormat('@'); // keep week as text
+  const lock = LockService.getScriptLock(); lock.waitLock(10000);
+  try {
+    const s = planSheet_();
+    const found = planFind_(week, storeId);
+    const now = new Date();
+    const row = [week, String(storeId), status, JSON.stringify(data), who || 'Tracker', now, status === 'Sent' ? now : (found && found.sentAt) || ''];
+    if (found) s.getRange(found.row, 1, 1, row.length).setValues([row]);
+    else s.appendRow(row);
+    s.getRange(2, 1, Math.max(s.getLastRow() - 1, 1), 1).setNumberFormat('@'); // keep week as text
+    SpreadsheetApp.flush();
+  } finally { lock.releaseLock(); }
 }
 
 /* ---------------- Store and people lookups ---------------- */
